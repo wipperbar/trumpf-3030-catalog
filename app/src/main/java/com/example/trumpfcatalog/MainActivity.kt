@@ -1,5 +1,7 @@
 package com.example.trumpfcatalog
 
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -18,75 +20,122 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.room.*
+import java.io.FileOutputStream
 
-@Entity(tableName = "fault_codes")
 data class FaultCode(
-    @PrimaryKey(autoGenerate = true) val id: Int,
+    val id: Int,
     val code: String,
     val subsystem: String,
     val title: String,
-    val cause: String?,
-    val remedy: String?,
-    val parts: String?
+    val cause: String,
+    val remedy: String,
+    val parts: String
 )
 
-@Entity(tableName = "spare_parts")
 data class SparePart(
-    @PrimaryKey(autoGenerate = true) val id: Int,
+    val id: Int,
     val name: String,
-    @ColumnInfo(name = "oem_number") val oemNumber: String,
+    val oemNumber: String,
     val analogs: String,
-    val notes: String?
+    val notes: String
 )
+class DbHelper(context: Context) {
+    private val dbFile = context.getDatabasePath("trumpf_v1.db")
 
-@Dao
-interface CatalogDao {
-    @Query("SELECT * FROM fault_codes WHERE code LIKE '%' || :q || '%' OR title LIKE '%' || :q || '%' OR parts LIKE '%' || :q || '%' LIMIT 200")
-    suspend fun searchCodes(q: String): List<FaultCode>
+    init {
+        if (!dbFile.exists()) {
+            dbFile.parentFile?.mkdirs()
+            context.assets.open("trumpf_codes.db").use { input ->
+                FileOutputStream(dbFile).use { output ->
+                    input.copyTo(output)
+                }
+            }
+        }
+    }
 
-    @Query("SELECT * FROM spare_parts WHERE name LIKE '%' || :q || '%' OR oem_number LIKE '%' || :q || '%' OR analogs LIKE '%' || :q || '%'")
-    suspend fun searchParts(q: String): List<SparePart>
-}
-
-@Database(entities = [FaultCode::class, SparePart::class], version = 1, exportSchema = false)
-abstract class AppDatabase : RoomDatabase() {
-    abstract fun dao(): CatalogDao
+    fun searchCodes(query: String, subsystemFilter: String): List<FaultCode> {
+        val list = mutableListOf<FaultCode>()
+        val db = SQLiteDatabase.openDatabase(dbFile.path, null, SQLiteDatabase.OPEN_READONLY)
+        val q = "%${query.trim()}%"
+        val cursor = db.rawQuery(
+            "SELECT id, code, subsystem, title, IFNULL(cause,''), IFNULL(remedy,''), IFNULL(parts,'') " +
+            "FROM fault_codes WHERE (code LIKE ? OR title LIKE ? OR parts LIKE ?) LIMIT 200",
+            arrayOf(q, q, q)
+        )
+        while (cursor.moveToNext()) {
+            val sub = cursor.getString(2)
+            if (subsystemFilter == "Все" || sub.contains(subsystemFilter, ignoreCase = true)) {
+                list.add(
+                    FaultCode(
+                        id = cursor.getInt(0),
+                        code = cursor.getString(1),
+                        subsystem = sub,
+                        title = cursor.getString(3),
+                        cause = cursor.getString(4),
+                        remedy = cursor.getString(5),
+                        parts = cursor.getString(6)
+                    )
+                )
+            }
+        }
+        cursor.close()
+        db.close()
+        return list
+    }
+    fun searchParts(query: String): List<SparePart> {
+        val list = mutableListOf<SparePart>()
+        val db = SQLiteDatabase.openDatabase(dbFile.path, null, SQLiteDatabase.OPEN_READONLY)
+        val q = "%${query.trim()}%"
+        val cursor = db.rawQuery(
+            "SELECT id, name, oem_number, analogs, IFNULL(notes,'') " +
+            "FROM spare_parts WHERE name LIKE ? OR oem_number LIKE ? OR analogs LIKE ?",
+            arrayOf(q, q, q)
+        )
+        while (cursor.moveToNext()) {
+            list.add(
+                SparePart(
+                    id = cursor.getInt(0),
+                    name = cursor.getString(1),
+                    oemNumber = cursor.getString(2),
+                    analogs = cursor.getString(3),
+                    notes = cursor.getString(4)
+                )
+            )
+        }
+        cursor.close()
+        db.close()
+        return list
+    }
 }
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val db = Room.databaseBuilder(applicationContext, AppDatabase::class.java, "trumpf.db")
-            .createFromAsset("trumpf_codes.db")
-            .build()
+        val helper = DbHelper(applicationContext)
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    TrumpfCatalogScreen(db.dao())
+                    TrumpfCatalogScreen(helper)
                 }
             }
         }
     }
 }
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun TrumpfCatalogScreen(dao: CatalogDao) {
+fun TrumpfCatalogScreen(helper: DbHelper) {
     var query by remember { mutableStateOf("") }
     var selectedTab by remember { mutableStateOf("Все") }
-    var codes by remember { mutableStateOf<List<FaultCode>>(emptyList()) }
-    var parts by remember { mutableStateOf<List<SparePart>>(emptyList()) }
     var selectedCode by remember { mutableStateOf<FaultCode?>(null) }
 
     val filters = listOf("Все", "DIAS", "TASC", "SINUMERIK", "SINAMICS", "PLC", "Запчасти")
 
-    LaunchedEffect(query, selectedTab) {
-        codes = dao.searchCodes(query).filter {
-            selectedTab == "Все" || it.subsystem.contains(selectedTab, ignoreCase = true)
-        }
-        parts = dao.searchParts(query)
+    val codes = remember(query, selectedTab) {
+        if (selectedTab != "Запчасти") helper.searchCodes(query, selectedTab) else emptyList()
+    }
+    val parts = remember(query, selectedTab) {
+        if (selectedTab == "Запчасти") helper.searchParts(query) else emptyList()
     }
 
     Column(
@@ -123,7 +172,6 @@ fun TrumpfCatalogScreen(dao: CatalogDao) {
         }
 
         Spacer(modifier = Modifier.height(12.dp))
-
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (selectedTab == "Запчасти") {
                 items(parts) { part ->
@@ -143,7 +191,7 @@ fun TrumpfCatalogScreen(dao: CatalogDao) {
                                 text = "Аналоги: ${part.analogs}",
                                 style = MaterialTheme.typography.bodyMedium
                             )
-                            if (!part.notes.isNullOrBlank()) {
+                            if (part.notes.isNotBlank()) {
                                 Text(
                                     text = part.notes,
                                     style = MaterialTheme.typography.bodySmall,
@@ -188,7 +236,6 @@ fun TrumpfCatalogScreen(dao: CatalogDao) {
             }
         }
     }
-
     selectedCode?.let { item ->
         AlertDialog(
             onDismissRequest = { selectedCode = null },
@@ -199,13 +246,13 @@ fun TrumpfCatalogScreen(dao: CatalogDao) {
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(item.title, fontWeight = FontWeight.Bold)
-                    if (!item.cause.isNullOrBlank()) {
+                    if (item.cause.isNotBlank()) {
                         Text("Причина:\n${item.cause}")
                     }
-                    if (!item.remedy.isNullOrBlank()) {
+                    if (item.remedy.isNotBlank()) {
                         Text("Устранение:\n${item.remedy}")
                     }
-                    if (!item.parts.isNullOrBlank()) {
+                    if (item.parts.isNotBlank()) {
                         Text(
                             text = "Детали и аналоги:\n${item.parts}",
                             color = Color(0xFF81C784)
